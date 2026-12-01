@@ -87,7 +87,8 @@ test('@huggingface/transformers が入っていなければ、使えないこと
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-// サイトに、Transformers.js の代わりの偽のモジュールを置く。cpu 以外の device では、読み込みは成功するが計算で失敗する
+// サイトに、Transformers.js の代わりの偽のモジュールを置く。cpu 以外の device では、読み込みは成功するが計算で失敗する。
+// cpuBroken を true にすると、cpu でも計算で失敗する
 const fakeSite = () => {
   const dir = tmp();
   const pkg = path.join(dir, 'node_modules', '@huggingface', 'transformers');
@@ -97,12 +98,13 @@ const fakeSite = () => {
   fs.writeFileSync(path.join(pkg, 'index.js'), `
     exports.env = {};
     exports.loads = [];
+    exports.cpuBroken = false;
     exports.AutoTokenizer = { from_pretrained: async () => () => ({}) };
     exports.AutoModel = {
       from_pretrained: async (name, { device }) => {
         exports.loads.push(device);
         return async () => {
-          if (device !== 'cpu') throw new Error('device lost');
+          if (device !== 'cpu' || exports.cpuBroken) throw new Error('device lost');
           const data = new Float32Array(${DIM});
           data[0] = 1;
           return { last_hidden_state: { dims: [1, 1, ${DIM}], data } };
@@ -127,5 +129,33 @@ test('device で計算に失敗したら、cpu で読み込み直して続ける
   await embedder.embed(['記事C']);
   const fake = require(path.join(dir, 'node_modules', '@huggingface', 'transformers'));
   assert.deepEqual(fake.loads, ['webgpu', 'cpu']);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('cpu に切り替えても計算に失敗したら、次の生成で読み込みからやり直す', async () => {
+  const dir = fakeSite();
+  const embedder = createEmbedder({ baseDir: dir, cacheDir: path.join(dir, '.yukari-cache'), device: 'webgpu', log: silent });
+  const fake = require(path.join(dir, 'node_modules', '@huggingface', 'transformers'));
+  fake.cpuBroken = true;
+  await assert.rejects(embedder.embed(['記事A']), /device lost/);
+  assert.deepEqual(fake.loads, ['webgpu', 'cpu']);
+
+  fake.cpuBroken = false;
+  assert.deepEqual(await embedder.embed(['記事A']), [unit(0)]);
+  assert.deepEqual(fake.loads, ['webgpu', 'cpu', 'cpu']);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('最初から cpu で計算に失敗したときも、次の生成で読み込みからやり直す', async () => {
+  const dir = fakeSite();
+  const embedder = createEmbedder({ baseDir: dir, cacheDir: path.join(dir, '.yukari-cache'), device: 'cpu', log: silent });
+  const fake = require(path.join(dir, 'node_modules', '@huggingface', 'transformers'));
+  fake.cpuBroken = true;
+  await assert.rejects(embedder.embed(['記事A']), /device lost/);
+  assert.deepEqual(fake.loads, ['cpu']);
+
+  fake.cpuBroken = false;
+  assert.deepEqual(await embedder.embed(['記事A']), [unit(0)]);
+  assert.deepEqual(fake.loads, ['cpu', 'cpu']);
   fs.rmSync(dir, { recursive: true, force: true });
 });
