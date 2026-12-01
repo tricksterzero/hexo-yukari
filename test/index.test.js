@@ -178,6 +178,18 @@ test('Transformers.js が無いサイトで生成を繰り返しても、警告�
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('ベクトルのキャッシュを保存できなくても、意味ベクトルで判定する', async () => {
+  for (const [yukari, signal] of [[EMBEDDING, 'embedding'], [COMBINE, 'both']]) {
+    const dir = fakeSite();
+    fs.writeFileSync(path.join(dir, '.yukari-cache'), ''); // ファイルがあると、キャッシュのフォルダを作れない
+    const { relatedOf, warnings, infos } = await generate(meaning, { yukari, baseDir: dir });
+    assert.deepEqual(relatedOf('m0'), ['m1/'], signal);
+    assert.match(warnings.at(-1), /を保存できないため、保存せずに続けます/);
+    assert.match(infos.at(-1), new RegExp(`^yukari: 4 posts, 0 without related posts, signal ${signal}, `));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('記事が無ければ、意味ベクトルを計算しない', async () => {
   const { warnings, infos } = await generate([], { yukari: EMBEDDING });
   assert.deepEqual(warnings, []);

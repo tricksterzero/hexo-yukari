@@ -126,6 +126,22 @@ test('save に配列以外を渡すと例外を投げ、キャッシュを変え
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('保存に失敗したら例外を投げ、一時ファイルを残さない。ベクトルは残し、次の save で保存する', () => {
+  const dir = tmp();
+  const file = path.join(dir, 'embeddings.json');
+  const a = new EmbeddingCache(file);
+  a.set('記事A', unit(0));
+  fs.mkdirSync(file); // フォルダがあると、ファイルを置き換えられない
+  assert.throws(() => a.save(['記事A']), (err) => err.syscall === 'rename');
+  assert.deepEqual(fs.readdirSync(dir), ['embeddings.json']);
+  assert.deepEqual(a.get('記事A'), unit(0));
+
+  fs.rmdirSync(file);
+  a.save(['記事A']);
+  assert.deepEqual(new EmbeddingCache(file).get('記事A'), unit(0));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('@huggingface/transformers が入っていなければ、使えないことを返す', () => {
   const dir = tmp();
   const warnings = [];
@@ -280,6 +296,28 @@ test('キャッシュを読み込めなければ、警告してすべて計算�
   assert.deepEqual(await next.embed(['記事A']), [unit(0)]);
   assert.deepEqual(fake.loads, ['cpu']);
   assert.equal(warnings.length, 1);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('キャッシュを保存できなくても、警告して計算したベクトルを返し、次の生成でもう一度保存する', async () => {
+  const dir = fakeSite();
+  const cacheDir = path.join(dir, '.yukari-cache');
+  const file = path.join(cacheDir, 'embeddings.json');
+  const warnings = [];
+  const embedder = createEmbedder({ baseDir: dir, cacheDir, log: { ...silent, warn: (...a) => warnings.push(format(...a)) } });
+  const fake = require(path.join(dir, 'node_modules', '@huggingface', 'transformers'));
+  fs.mkdirSync(file, { recursive: true });
+  for (const times of [1, 2]) {
+    assert.deepEqual(await embedder.embed(['記事A']), [unit(0)]);
+    assert.equal(warnings.length, times);
+    assert.match(warnings.at(-1), /^yukari: ベクトルのキャッシュ .*embeddings\.json を保存できないため、保存せずに続けます\([A-Z]+\)$/);
+  }
+
+  fs.rmdirSync(file);
+  assert.deepEqual(await embedder.embed(['記事A']), [unit(0)]);
+  assert.equal(warnings.length, 2);
+  assert.equal(fake.runs.length, 1);
+  assert.deepEqual(new EmbeddingCache(file).get('記事A'), unit(0));
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
