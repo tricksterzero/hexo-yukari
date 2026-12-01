@@ -154,7 +154,7 @@ test('@huggingface/transformers が入っていなければ、使えないこと
 // サイトに、Transformers.js の代わりの偽のモジュールを置く。cpu 以外の device では、読み込みは成功するが計算で失敗する。
 // cpuBroken を true にすると、cpu でも計算で失敗する。loadBroken に入れた device では、読み込みで失敗する。
 // cpu 以外の device は、healthyRuns の回数だけ計算に成功してから失敗する。計算に成功した device と文章を runs に残す。
-// モデルの出力は、先頭から values を並べ、残りを0にしたもの
+// モデルの出力は、長さが dim で、先頭から values を並べ、残りを0にしたもの
 const fakeSite = () => {
   const dir = tmp();
   const pkg = path.join(dir, 'node_modules', '@huggingface', 'transformers');
@@ -169,6 +169,7 @@ const fakeSite = () => {
     exports.healthyRuns = 0;
     exports.runs = [];
     exports.values = [1];
+    exports.dim = ${DIM};
     exports.AutoTokenizer = { from_pretrained: async () => (text) => ({ text }) };
     exports.AutoModel = {
       from_pretrained: async (name, { device }) => {
@@ -177,9 +178,9 @@ const fakeSite = () => {
         return async ({ text }) => {
           if (device === 'cpu' ? exports.cpuBroken : exports.healthyRuns-- <= 0) throw new Error('device lost');
           exports.runs.push([device, text]);
-          const data = new Float32Array(${DIM});
+          const data = new Float32Array(exports.dim);
           data.set(exports.values);
-          return { last_hidden_state: { dims: [1, 1, ${DIM}], data } };
+          return { last_hidden_state: { dims: [1, 1, exports.dim], data } };
         };
       },
     };
@@ -196,6 +197,29 @@ test('ベクトルは長さを1にして、小数点以下5桁に丸める', asy
   assert.deepEqual(vector.slice(0, 4), [0.33333, 0.66667, -0.66667, 0]);
   assert.equal(vector.length, DIM);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('計算したベクトルの形が正しくなければ、理由を書いた例外を投げ、キャッシュに入れない', async () => {
+  const nonFinite = 'unexpected embedding (non-finite value)';
+  const cases = [
+    [{ dim: DIM - 1 }, `unexpected embedding (length ${DIM - 1}, expected ${DIM})`],
+    [{ dim: DIM + 1 }, `unexpected embedding (length ${DIM + 1}, expected ${DIM})`],
+    [{ values: [NaN] }, nonFinite],
+    [{ values: [Infinity] }, nonFinite],
+    [{ values: [0] }, nonFinite], // すべて0だと長さを1にできない
+  ];
+  for (const [output, message] of cases) {
+    const dir = fakeSite();
+    const cacheDir = path.join(dir, '.yukari-cache');
+    const warnings = [];
+    const embedder = createEmbedder({ baseDir: dir, cacheDir, device: 'webgpu', log: { ...silent, warn: (...a) => warnings.push(format(...a)) } });
+    const fake = require(path.join(dir, 'node_modules', '@huggingface', 'transformers'));
+    Object.assign(fake, output, { healthyRuns: 1 });
+    await assert.rejects(embedder.embed(['記事A']), { message });
+    assert.deepEqual(warnings, [`yukari: device "webgpu" で計算できないため cpu で続けます(${message})`]);
+    assert.equal(fs.existsSync(cacheDir), false);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('device で計算に失敗したら、cpu で読み込み直して続ける', async () => {
