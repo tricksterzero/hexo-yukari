@@ -17,18 +17,18 @@ test('意味ベクトルに渡す文章は、タイトルと記法を取り除�
   assert.equal(embeddingText('題名', '本文の[リンク](/a.html)と`code`\n\n次の段落'), '題名\n本文のリンクと 次の段落');
 });
 
-test('キャッシュは文章が同じなら同じベクトルを返し、使わなかったものは保存時に捨てる', () => {
+test('キャッシュは文章が同じなら同じベクトルを返し、保存時に渡さなかったものは捨てる', () => {
   const dir = tmp();
   const file = path.join(dir, 'embeddings.json');
   const a = new EmbeddingCache(file);
   a.set('記事A', unit(0));
   a.set('記事B', unit(1));
-  a.save();
+  a.save(['記事A', '記事B']);
 
   const b = new EmbeddingCache(file);
   assert.deepEqual(b.get('記事A'), unit(0));
   assert.equal(b.get('記事C'), undefined);
-  b.save(); // 記事B は今回使っていない
+  b.save(['記事A', '記事C']);
 
   const c = new EmbeddingCache(file);
   assert.deepEqual(c.get('記事A'), unit(0));
@@ -87,28 +87,42 @@ test('形の正しくないベクトルは、キャッシュに無いものと�
   a.set('短い', [1, 0]);
   a.set('文字列入り', [...unit(0).slice(1), 'x']);
   a.set('正しい', unit(2));
-  a.save();
+  a.save(['オブジェクト', '短い', '文字列入り', '正しい']);
   const b = new EmbeddingCache(file);
   for (const text of ['オブジェクト', '短い', '文字列入り']) assert.equal(b.get(text), undefined);
   assert.deepEqual(b.get('正しい'), unit(2));
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('途中で失敗した生成の使用記録は、次の生成に持ち越さない', () => {
+test('get や set をした文章でも、save に渡さなければ捨てる。渡せば、get をしていなくても残す', () => {
   const dir = tmp();
   const file = path.join(dir, 'embeddings.json');
   const a = new EmbeddingCache(file);
   a.set('記事A', unit(0));
   a.set('記事B', unit(1));
-  a.save();
+  a.save(['記事A', '記事B']);
 
   const b = new EmbeddingCache(file);
-  b.begin();
-  b.get('記事B'); // この生成は保存の前に失敗した
-  b.begin();
-  b.get('記事A');
-  b.save();
-  assert.equal(new EmbeddingCache(file).get('記事B'), undefined);
+  b.get('記事B');
+  b.set('記事C', unit(2));
+  b.save(['記事A']);
+  const c = new EmbeddingCache(file);
+  assert.deepEqual(c.get('記事A'), unit(0));
+  for (const text of ['記事B', '記事C']) assert.equal(c.get(text), undefined);
+
+  c.save([]);
+  assert.equal(new EmbeddingCache(file).get('記事A'), undefined);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('save に配列以外を渡すと例外を投げ、キャッシュを変えない', () => {
+  const dir = tmp();
+  const file = path.join(dir, 'embeddings.json');
+  const a = new EmbeddingCache(file);
+  a.set('記事A', unit(0));
+  for (const texts of [undefined, null, '記事A', new Set(['記事A'])]) assert.throws(() => a.save(texts), /texts must be an array/);
+  assert.deepEqual(a.get('記事A'), unit(0));
+  assert.equal(fs.existsSync(file), false);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -253,6 +267,37 @@ test('キャッシュを読み込めなければ、警告してすべて計算�
   assert.deepEqual(await next.embed(['記事A']), [unit(0)]);
   assert.deepEqual(fake.loads, ['cpu']);
   assert.equal(warnings.length, 1);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('その生成で渡した記事のベクトルだけをキャッシュに残す。失敗した生成の記事は、次の生成に持ち越さない', async () => {
+  const dir = fakeSite();
+  const cacheDir = path.join(dir, '.yukari-cache');
+  const file = path.join(cacheDir, 'embeddings.json');
+  const embedder = createEmbedder({ baseDir: dir, cacheDir, device: 'cpu', log: silent });
+  const fake = require(path.join(dir, 'node_modules', '@huggingface', 'transformers'));
+  await embedder.embed(['記事A', '記事B']);
+  assert.equal(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).entries).length, 2);
+
+  fake.cpuBroken = true;
+  await assert.rejects(embedder.embed(['記事B', '記事C']), /device lost/);
+  fake.cpuBroken = false;
+  await embedder.embed(['記事A']);
+  assert.equal(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).entries).length, 1);
+  assert.deepEqual(new EmbeddingCache(file).get('記事A'), unit(0));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('変わった記事が無ければ、キャッシュのファイルを書き直さない', async () => {
+  const dir = fakeSite();
+  const cacheDir = path.join(dir, '.yukari-cache');
+  const file = path.join(cacheDir, 'embeddings.json');
+  await createEmbedder({ baseDir: dir, cacheDir, log: silent }).embed(['記事A']);
+
+  const next = createEmbedder({ baseDir: dir, cacheDir, log: silent });
+  fs.rmSync(file); // 書き直せば、また現れる
+  await next.embed(['記事A']);
+  assert.equal(fs.existsSync(file), false);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
