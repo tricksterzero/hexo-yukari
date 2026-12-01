@@ -53,6 +53,10 @@ test('count が0以上の整数でなければ例外を投げる', () => {
   for (const d of relate(docs, { count: 0 }).values()) assert.deepEqual(d.related, []);
 });
 
+test('id が重複していれば例外を投げる', () => {
+  assert.throws(() => relate([...docs, { ...docs[0] }], { count: 2 }), /doc ids must be unique: game1/);
+});
+
 // まとまったシリーズ(s1〜s4)と、s1 とだけ語を1つ共有する単発の記事
 const series = [
   { id: 's1', title: '耐久ヘル', text: 'ヘル 耐久 セシル 装備 スナイパー 遠征 護石', date: day(1) },

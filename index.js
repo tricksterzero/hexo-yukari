@@ -4,6 +4,7 @@
 const path = require('path');
 const { relate } = require('./lib/relate');
 const { createLinkResolver } = require('./lib/links');
+const { groupByRoute } = require('./lib/routes');
 const { normalizeConfig } = require('./lib/config');
 
 const config = normalizeConfig(hexo.config.yukari, hexo.log.warn.bind(hexo.log));
@@ -24,9 +25,13 @@ if (config.enable) {
       return;
     }
     const linksOf = createLinkResolver(posts, hexo.config);
-    // _id は db.json を作り直すたびに変わるので、同点の並びや計算順を決める id には path を使う
-    const pathOf = new Map(posts.map((post) => [post._id, post.path]));
-    const docs = posts.map((post) => ({
+    const groups = groupByRoute(posts, (p) => hexo.route.format(p));
+    for (const { route, posts: same } of groups) {
+      if (same.length > 1) hexo.log.warn('yukari: 次の記事は同じ URL(%s)になるため、関連記事では1件として扱います: %s', route, same.map((post) => post.source).join(', '));
+    }
+    // _id は db.json を作り直すたびに変わるので、同点の並びや計算順を決める id には path を使う。同じ URL の記事は代表の path にそろえる
+    const pathOf = new Map(groups.flatMap(({ primary, posts: same }) => same.map((post) => [post._id, primary.path])));
+    const docs = groups.map(({ primary: post }) => ({
       id: post.path,
       title: post.title || '',
       text: post._content || '',
@@ -62,10 +67,10 @@ if (config.enable) {
     }
     if (!result) result = relate(docs, { count: config.count, signal: 'text' });
 
-    relatedPaths = new Map(posts.map((post) => [post._id, result.get(post.path).related]));
+    relatedPaths = new Map(posts.map((post) => [post._id, result.get(pathOf.get(post._id)).related]));
 
     const fallback = [...result.values()].filter((r) => r.fallback).length;
-    hexo.log.info('yukari: %d posts, %d without related posts, signal %s, %d ms', posts.length, fallback, signal, Date.now() - started);
+    hexo.log.info('yukari: %d posts, %d without related posts, signal %s, %d ms', docs.length, fallback, signal, Date.now() - started);
   });
 
   // テーマには page.related_posts(記事の path の配列)として渡す。NexT はこの形をそのまま表示できる。
