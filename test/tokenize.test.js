@@ -19,6 +19,10 @@ test('3文字以上の漢字の連続は2文字ずつにも分ける', () => {
   assert.deepEqual(tokenize('高難易度', { bigram: true }), ['高難易度', '高難', '難易', '易度']);
 });
 
+test('bigram を渡さなければ、3文字以上の漢字の連続を2文字ずつにも分ける', () => {
+  assert.deepEqual(tokenize('高難易度'), ['高難易度', '高難', '難易', '易度']);
+});
+
 test('全角英数字と半角カタカナをそろえ、英字は小文字にする', () => {
   assert.deepEqual(tokenize('ＨｅｘｏとｶﾀｶﾅとNexT', { bigram: false }), ['hexo', 'カタカナ', 'next']);
 });

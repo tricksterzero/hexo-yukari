@@ -10,12 +10,14 @@ const { DIM } = require('../lib/embed');
 
 const day = (n) => Date.UTC(2026, 0, n);
 
-// Hexo の代わりのオブジェクトで index.js を読み込み、生成の前のフィルターを実行する
-const generate = async (posts, { yukari, baseDir = __dirname } = {}) => {
+// Hexo の代わりのオブジェクトで index.js を読み込む。run は、渡した記事で生成の前のフィルターを実行する。
+// run を続けて呼ぶと、hexo server のように同じ Hexo で生成を繰り返す
+const loadPlugin = ({ yukari, baseDir = __dirname } = {}) => {
   const filters = {};
   const warnings = [];
   const infos = [];
-  global.hexo = {
+  let posts = [];
+  const hexo = {
     base_dir: baseDir,
     config: { url: 'https://example.jp', root: '/', yukari },
     log: { info: (...a) => infos.push(formatLog(...a)), warn: (...a) => warnings.push(formatLog(...a)) },
@@ -25,17 +27,35 @@ const generate = async (posts, { yukari, baseDir = __dirname } = {}) => {
   };
   const file = require.resolve('../index.js');
   delete require.cache[file];
-  require(file);
+  global.hexo = hexo; // index.js は、読み込むときにも生成のときにもグローバルの hexo を使う
   try {
-    await filters.before_generate();
-  } catch (err) {
-    err.warnings = warnings; // 例外のときも、それまでに出した警告を確かめられるようにする
-    throw err;
+    require(file);
   } finally {
     delete global.hexo;
   }
+  const run = async (current) => {
+    posts = current;
+    global.hexo = hexo;
+    try {
+      await filters.before_generate();
+    } finally {
+      delete global.hexo;
+    }
+  };
   const relatedOf = (id) => filters.template_locals({ page: { __post: true, _id: id } }).page.related_posts;
-  return { relatedOf, warnings, infos };
+  return { run, relatedOf, warnings, infos };
+};
+
+// 1回だけ生成する
+const generate = async (posts, options) => {
+  const plugin = loadPlugin(options);
+  try {
+    await plugin.run(posts);
+  } catch (err) {
+    err.warnings = plugin.warnings; // 例外のときも、それまでに出した警告を確かめられるようにする
+    throw err;
+  }
+  return plugin;
 };
 
 const post = (id, path, n, content) => ({
@@ -75,7 +95,8 @@ test('同じ URL の記事のどれへのリンクでも、リンク済みとし
   }
 });
 
-// Transformers.js の代わりの偽のモジュールを置いたサイト。護石・狩猟笛の記事と、それ以外の記事の2方向のベクトルを返す
+// Transformers.js の代わりの偽のモジュールを置いたサイト。護石・狩猟笛の記事と、それ以外の記事の2方向のベクトルを返す。
+// モデルを読み込んだ回数を loads に残す
 const fakeSite = ({ broken = false } = {}) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yukari-index-'));
   const pkg = path.join(dir, 'node_modules', '@huggingface', 'transformers');
@@ -84,13 +105,17 @@ const fakeSite = ({ broken = false } = {}) => {
   fs.writeFileSync(path.join(pkg, 'package.json'), '{"name":"@huggingface/transformers","main":"index.js"}');
   fs.writeFileSync(path.join(pkg, 'index.js'), `
     exports.env = {};
+    exports.loads = 0;
     exports.AutoTokenizer = { from_pretrained: async () => (text) => text };
     exports.AutoModel = {
-      from_pretrained: async () => async (text) => {
-        if (${broken}) throw new Error('device lost');
-        const data = new Float32Array(${DIM});
-        data[/護石|狩猟笛/.test(text) ? 0 : 1] = 1;
-        return { last_hidden_state: { dims: [1, 1, ${DIM}], data } };
+      from_pretrained: async () => {
+        exports.loads++;
+        return async (text) => {
+          if (${broken}) throw new Error('device lost');
+          const data = new Float32Array(${DIM});
+          data[/護石|狩猟笛/.test(text) ? 0 : 1] = 1;
+          return { last_hidden_state: { dims: [1, 1, ${DIM}], data } };
+        };
       },
     };
   `);
@@ -126,6 +151,31 @@ test('Transformers.js が無いか、意味ベクトルの計算に失敗した�
     }
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('生成を繰り返しても、モデルは1回だけ読み込み、増えた記事だけを計算する', async () => {
+  const dir = fakeSite();
+  const { run, warnings, infos } = loadPlugin({ yukari: EMBEDDING, baseDir: dir });
+  await run(meaning.slice(0, 3));
+  await run(meaning);
+  const embedded = infos.filter((info) => info.includes('embedded'));
+  assert.equal(embedded.length, 2);
+  assert.match(embedded[0], /^yukari: 3 posts embedded on cpu, /);
+  assert.match(embedded[1], /^yukari: 1 posts embedded on cpu, /);
+  const fake = require(path.join(dir, 'node_modules', '@huggingface', 'transformers'));
+  assert.equal(fake.loads, 1);
+  assert.deepEqual(warnings, []);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('Transformers.js が無いサイトで生成を繰り返しても、警告は1回だけ出す', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yukari-index-'));
+  const { run, warnings } = loadPlugin({ yukari: EMBEDDING, baseDir: dir });
+  await run(meaning);
+  await run(meaning);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /^yukari: @huggingface\/transformers を読み込めない/);
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('記事が無ければ、意味ベクトルを計算しない', async () => {

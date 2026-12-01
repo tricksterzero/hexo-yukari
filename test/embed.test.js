@@ -137,7 +137,8 @@ test('@huggingface/transformers が入っていなければ、使えないこと
 
 // サイトに、Transformers.js の代わりの偽のモジュールを置く。cpu 以外の device では、読み込みは成功するが計算で失敗する。
 // cpuBroken を true にすると、cpu でも計算で失敗する。loadBroken に入れた device では、読み込みで失敗する。
-// cpu 以外の device は、healthyRuns の回数だけ計算に成功してから失敗する。計算に成功した device と文章を runs に残す
+// cpu 以外の device は、healthyRuns の回数だけ計算に成功してから失敗する。計算に成功した device と文章を runs に残す。
+// モデルの出力は、先頭から values を並べ、残りを0にしたもの
 const fakeSite = () => {
   const dir = tmp();
   const pkg = path.join(dir, 'node_modules', '@huggingface', 'transformers');
@@ -151,6 +152,7 @@ const fakeSite = () => {
     exports.loadBroken = [];
     exports.healthyRuns = 0;
     exports.runs = [];
+    exports.values = [1];
     exports.AutoTokenizer = { from_pretrained: async () => (text) => ({ text }) };
     exports.AutoModel = {
       from_pretrained: async (name, { device }) => {
@@ -160,7 +162,7 @@ const fakeSite = () => {
           if (device === 'cpu' ? exports.cpuBroken : exports.healthyRuns-- <= 0) throw new Error('device lost');
           exports.runs.push([device, text]);
           const data = new Float32Array(${DIM});
-          data[0] = 1;
+          data.set(exports.values);
           return { last_hidden_state: { dims: [1, 1, ${DIM}], data } };
         };
       },
@@ -168,6 +170,17 @@ const fakeSite = () => {
   `);
   return dir;
 };
+
+test('ベクトルは長さを1にして、小数点以下5桁に丸める', async () => {
+  const dir = fakeSite();
+  const embedder = createEmbedder({ baseDir: dir, cacheDir: path.join(dir, '.yukari-cache'), log: silent });
+  const fake = require(path.join(dir, 'node_modules', '@huggingface', 'transformers'));
+  fake.values = [1, 2, -2]; // 長さは3
+  const [vector] = await embedder.embed(['記事A']);
+  assert.deepEqual(vector.slice(0, 4), [0.33333, 0.66667, -0.66667, 0]);
+  assert.equal(vector.length, DIM);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
 
 test('device で計算に失敗したら、cpu で読み込み直して続ける', async () => {
   const dir = fakeSite();
