@@ -39,8 +39,7 @@ if (config.enable) {
       links: linksOf(post).map((id) => pathOf.get(id)),
     }));
 
-    let signal = 'text';
-    let result;
+    let vectors; // 意味ベクトル。使わないか、使えなければ undefined
     if (embedding.enable && docs.length) {
       // Transformers.js の読み込みには時間がかかるので、hexo new などでは読み込まず、最初の生成で読み込む
       if (!embedder) {
@@ -55,17 +54,17 @@ if (config.enable) {
       if (embedder.available) {
         try {
           const { embeddingText } = require('./lib/embed');
-          const vectors = await embedder.embed(docs.map((d) => embeddingText(d.title, d.text)));
-          const withVectors = docs.map((d, i) => ({ ...d, embedding: vectors[i] }));
-          signal = embedding.combine ? 'both' : 'embedding';
-          result = relate(withVectors, { count: config.count, signal });
+          vectors = await embedder.embed(docs.map((d) => embeddingText(d.title, d.text)));
         } catch (err) {
-          signal = 'text';
           hexo.log.warn('yukari: 意味ベクトルを使えないため、本文の語で判定します(%s)', String(err.message).split('\n')[0]);
         }
       }
     }
-    if (!result) result = relate(docs, { count: config.count, signal: 'text' });
+    // relate() の例外は意味ベクトルの失敗ではないので、本文の語に切り替えずにそのまま伝える
+    const vectorSignal = embedding.combine ? 'both' : 'embedding';
+    const signal = vectors ? vectorSignal : 'text';
+    const input = vectors ? docs.map((d, i) => ({ ...d, embedding: vectors[i] })) : docs;
+    const result = relate(input, { count: config.count, signal });
 
     relatedPaths = new Map(posts.map((post) => [post._id, result.get(pathOf.get(post._id)).related]));
 

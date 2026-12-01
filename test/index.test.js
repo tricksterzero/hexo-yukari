@@ -2,18 +2,23 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const { format: formatLog } = require('util');
+const { DIM } = require('../lib/embed');
 
 const day = (n) => Date.UTC(2026, 0, n);
 
 // Hexo の代わりのオブジェクトで index.js を読み込み、生成の前のフィルターを実行する
-const generate = async (posts) => {
+const generate = async (posts, { yukari, baseDir = __dirname } = {}) => {
   const filters = {};
   const warnings = [];
+  const infos = [];
   global.hexo = {
-    base_dir: __dirname,
-    config: { url: 'https://example.jp', root: '/', yukari: undefined },
-    log: { info() {}, warn: (...a) => warnings.push(formatLog(...a)) },
+    base_dir: baseDir,
+    config: { url: 'https://example.jp', root: '/', yukari },
+    log: { info: (...a) => infos.push(formatLog(...a)), warn: (...a) => warnings.push(formatLog(...a)) },
     locals: { get: () => ({ toArray: () => posts }) },
     route: { format: (path) => path.replace(/^\/+/, '').replace(/\/$/, '/index.html') },
     extend: { filter: { register: (name, fn) => { filters[name] = fn; } } },
@@ -21,10 +26,16 @@ const generate = async (posts) => {
   const file = require.resolve('../index.js');
   delete require.cache[file];
   require(file);
-  await filters.before_generate();
-  delete global.hexo;
+  try {
+    await filters.before_generate();
+  } catch (err) {
+    err.warnings = warnings; // 例外のときも、それまでに出した警告を確かめられるようにする
+    throw err;
+  } finally {
+    delete global.hexo;
+  }
   const relatedOf = (id) => filters.template_locals({ page: { __post: true, _id: id } }).page.related_posts;
-  return { relatedOf, warnings };
+  return { relatedOf, warnings, infos };
 };
 
 const post = (id, path, n, content) => ({
@@ -61,5 +72,80 @@ test('同じ URL の記事のどれへのリンクでも、リンク済みとし
       { ...post('d', 'd/', 5, '札幌 カレー'), title: 'カレー' }, // すべての記事に出る語は重みが0になるので、語を共有しない記事を混ぜる
     ]);
     assert.deepEqual(relatedOf('c'), ['e/'], link);
+  }
+});
+
+// Transformers.js の代わりの偽のモジュールを置いたサイト。護石・狩猟笛の記事と、それ以外の記事の2方向のベクトルを返す
+const fakeSite = ({ broken = false } = {}) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yukari-index-'));
+  const pkg = path.join(dir, 'node_modules', '@huggingface', 'transformers');
+  fs.mkdirSync(pkg, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'package.json'), '{}');
+  fs.writeFileSync(path.join(pkg, 'package.json'), '{"name":"@huggingface/transformers","main":"index.js"}');
+  fs.writeFileSync(path.join(pkg, 'index.js'), `
+    exports.env = {};
+    exports.AutoTokenizer = { from_pretrained: async () => (text) => text };
+    exports.AutoModel = {
+      from_pretrained: async () => async (text) => {
+        if (${broken}) throw new Error('device lost');
+        const data = new Float32Array(${DIM});
+        data[/護石|狩猟笛/.test(text) ? 0 : 1] = 1;
+        return { last_hidden_state: { dims: [1, 1, ${DIM}], data } };
+      },
+    };
+  `);
+  return dir;
+};
+
+// 語は重ならないが、意味ベクトルでは2組に分かれる記事
+const meaning = ['護石', '狩猟笛', '眼鏡', '視力'].map((title, i) => ({ ...post(`m${i}`, `m${i}/`, i + 1, title), title }));
+const EMBEDDING = { count: 1, embedding: true };
+const COMBINE = { count: 1, embedding: { enable: true, combine: true } };
+
+test('意味ベクトルを使うと、語を共有しない記事も関連記事にする', async () => {
+  for (const [yukari, signal] of [[EMBEDDING, 'embedding'], [COMBINE, 'both']]) {
+    const dir = fakeSite();
+    const { relatedOf, warnings, infos } = await generate(meaning, { yukari, baseDir: dir });
+    assert.deepEqual(relatedOf('m0'), ['m1/'], signal);
+    assert.deepEqual(relatedOf('m3'), ['m2/'], signal);
+    assert.deepEqual(warnings, []);
+    assert.match(infos.at(-1), new RegExp(`^yukari: 4 posts, 0 without related posts, signal ${signal}, `));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Transformers.js が無いか、意味ベクトルの計算に失敗したら、警告して本文の語で判定する', async () => {
+  const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'yukari-index-'));
+  for (const [dir, warning] of [[empty, /^yukari: @huggingface\/transformers を読み込めない/], [fakeSite({ broken: true }), /^yukari: 意味ベクトルを使えないため、本文の語で判定します\(device lost\)$/]]) {
+    for (const yukari of [EMBEDDING, COMBINE]) {
+      const { relatedOf, warnings, infos } = await generate(meaning, { yukari, baseDir: dir });
+      assert.deepEqual(relatedOf('m0'), []);
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0], warning);
+      assert.match(infos.at(-1), /^yukari: 4 posts, 4 without related posts, signal text, /);
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('記事が無ければ、意味ベクトルを計算しない', async () => {
+  const { warnings, infos } = await generate([], { yukari: EMBEDDING });
+  assert.deepEqual(warnings, []);
+  assert.match(infos.at(-1), /^yukari: 0 posts, 0 without related posts, signal text, /);
+});
+
+test('relate() の例外は、意味ベクトルの失敗として扱わず、どの信号でもそのまま伝える', async (t) => {
+  const relateModule = require('../lib/relate');
+  const original = relateModule.relate;
+  t.after(() => { relateModule.relate = original; });
+  relateModule.relate = () => { throw new Error('bug in relate'); };
+  for (const yukari of [{ count: 1 }, EMBEDDING, COMBINE]) {
+    const dir = fakeSite();
+    await assert.rejects(generate(meaning, { yukari, baseDir: dir }), (err) => {
+      assert.equal(err.message, 'bug in relate');
+      assert.deepEqual(err.warnings, [], JSON.stringify(yukari));
+      return true;
+    });
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
