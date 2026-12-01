@@ -139,7 +139,7 @@ test('意味ベクトルを使うときも、入力の順序を変えても結�
   }
 });
 
-test('意味ベクトルの無い記事があれば、意味ベクトルの信号を使わない', () => {
+test('意味ベクトルの無い記事があるか、信号が未知なら例外を投げる', () => {
   assert.throws(() => relate(docs, { signal: 'embedding' }), /needs embedding/);
   assert.throws(() => relate(docs, { signal: 'unknown' }), /unknown signal/);
 });
