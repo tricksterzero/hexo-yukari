@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { format } = require('util');
 const { createEmbedder, embeddingText, EmbeddingCache, DIM } = require('../lib/embed');
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'yukari-'));
@@ -42,6 +43,39 @@ test('壊れたキャッシュは空として扱う', () => {
   const file = path.join(dir, 'embeddings.json');
   fs.writeFileSync(file, '{broken');
   assert.equal(new EmbeddingCache(file).get('記事A'), undefined);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('キャッシュが無いときと VERSION が違うときは、警告せずに空から始める', () => {
+  const dir = tmp();
+  const file = path.join(dir, 'embeddings.json');
+  const warnings = [];
+  const warn = (...a) => warnings.push(format(...a));
+  assert.equal(new EmbeddingCache(file, warn).get('記事A'), undefined);
+  fs.writeFileSync(file, JSON.stringify({ version: 'old', entries: {} }));
+  assert.equal(new EmbeddingCache(file, warn).get('記事A'), undefined);
+  assert.deepEqual(warnings, []);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('キャッシュのファイルを読めないか、中身が壊れていれば、警告して空から始める', () => {
+  const dir = tmp();
+  const broken = path.join(dir, 'broken.json');
+  fs.writeFileSync(broken, '{broken');
+  const nullFile = path.join(dir, 'null.json');
+  fs.writeFileSync(nullFile, 'null');
+  const directory = path.join(dir, 'directory.json');
+  fs.mkdirSync(directory); // フォルダは読めない
+  for (const [file, reason] of [[broken, /JSON/], [nullFile, /null/], [directory, /^EISDIR$/]]) {
+    const warnings = [];
+    const cache = new EmbeddingCache(file, (...a) => warnings.push(a));
+    assert.equal(cache.get('記事A'), undefined);
+    assert.equal(warnings.length, 1, file);
+    const [message, name, detail] = warnings[0];
+    assert.equal(message, 'yukari: ベクトルのキャッシュ %s を読み込めないため、すべて計算し直します(%s)');
+    assert.equal(name, file);
+    assert.match(detail, reason);
+  }
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -143,6 +177,27 @@ test('cpu に切り替えても計算に失敗したら、次の生成で読み�
   fake.cpuBroken = false;
   assert.deepEqual(await embedder.embed(['記事A']), [unit(0)]);
   assert.deepEqual(fake.loads, ['webgpu', 'cpu', 'cpu']);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('キャッシュを読み込めなければ、警告してすべて計算し直し、次からは警告しない', async () => {
+  const dir = fakeSite();
+  const cacheDir = path.join(dir, '.yukari-cache');
+  fs.mkdirSync(cacheDir);
+  fs.writeFileSync(path.join(cacheDir, 'embeddings.json'), '{broken');
+  const warnings = [];
+  const log = { ...silent, warn: (...a) => warnings.push(format(...a)) };
+
+  assert.deepEqual(await createEmbedder({ baseDir: dir, cacheDir, log }).embed(['記事A']), [unit(0)]);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /^yukari: ベクトルのキャッシュ .*embeddings\.json を読み込めないため、すべて計算し直します\(.+\)$/);
+
+  // 計算し直したものが保存されている
+  const next = createEmbedder({ baseDir: dir, cacheDir, log });
+  const fake = require(path.join(dir, 'node_modules', '@huggingface', 'transformers'));
+  assert.deepEqual(await next.embed(['記事A']), [unit(0)]);
+  assert.deepEqual(fake.loads, ['cpu']);
+  assert.equal(warnings.length, 1);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
