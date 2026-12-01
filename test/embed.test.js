@@ -122,7 +122,8 @@ test('@huggingface/transformers が入っていなければ、使えないこと
 });
 
 // サイトに、Transformers.js の代わりの偽のモジュールを置く。cpu 以外の device では、読み込みは成功するが計算で失敗する。
-// cpuBroken を true にすると、cpu でも計算で失敗する
+// cpuBroken を true にすると、cpu でも計算で失敗する。loadBroken に入れた device では、読み込みで失敗する。
+// cpu 以外の device は、healthyRuns の回数だけ計算に成功してから失敗する。計算に成功した device と文章を runs に残す
 const fakeSite = () => {
   const dir = tmp();
   const pkg = path.join(dir, 'node_modules', '@huggingface', 'transformers');
@@ -133,12 +134,17 @@ const fakeSite = () => {
     exports.env = {};
     exports.loads = [];
     exports.cpuBroken = false;
-    exports.AutoTokenizer = { from_pretrained: async () => () => ({}) };
+    exports.loadBroken = [];
+    exports.healthyRuns = 0;
+    exports.runs = [];
+    exports.AutoTokenizer = { from_pretrained: async () => (text) => ({ text }) };
     exports.AutoModel = {
       from_pretrained: async (name, { device }) => {
         exports.loads.push(device);
-        return async () => {
-          if (device !== 'cpu' || exports.cpuBroken) throw new Error('device lost');
+        if (exports.loadBroken.includes(device)) throw new Error('no adapter\\nsecond line');
+        return async ({ text }) => {
+          if (device === 'cpu' ? exports.cpuBroken : exports.healthyRuns-- <= 0) throw new Error('device lost');
+          exports.runs.push([device, text]);
           const data = new Float32Array(${DIM});
           data[0] = 1;
           return { last_hidden_state: { dims: [1, 1, ${DIM}], data } };
@@ -163,6 +169,55 @@ test('device で計算に失敗したら、cpu で読み込み直して続ける
   await embedder.embed(['記事C']);
   const fake = require(path.join(dir, 'node_modules', '@huggingface', 'transformers'));
   assert.deepEqual(fake.loads, ['webgpu', 'cpu']);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('device でモデルを読み込めなければ、警告して cpu で続け、次の生成でもその device に戻らない', async () => {
+  const dir = fakeSite();
+  const warnings = [];
+  const embedder = createEmbedder({ baseDir: dir, cacheDir: path.join(dir, '.yukari-cache'), device: 'webgpu', log: { ...silent, warn: (...a) => warnings.push(format(...a)) } });
+  const fake = require(path.join(dir, 'node_modules', '@huggingface', 'transformers'));
+  fake.loadBroken = ['webgpu'];
+  assert.deepEqual(await embedder.embed(['記事A']), [unit(0)]);
+  assert.equal(embedder.device, 'cpu');
+  assert.deepEqual(warnings, ['yukari: device "webgpu" でモデルを読み込めないため cpu で続けます(no adapter)']);
+
+  await embedder.embed(['記事B']);
+  assert.deepEqual(fake.loads, ['webgpu', 'cpu']);
+  assert.equal(warnings.length, 1);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('cpu でもモデルを読み込めなければ例外を投げ、次の生成で cpu の読み込みからやり直す', async () => {
+  const dir = fakeSite();
+  const warnings = [];
+  const embedder = createEmbedder({ baseDir: dir, cacheDir: path.join(dir, '.yukari-cache'), device: 'webgpu', log: { ...silent, warn: (...a) => warnings.push(format(...a)) } });
+  const fake = require(path.join(dir, 'node_modules', '@huggingface', 'transformers'));
+  fake.loadBroken = ['webgpu', 'cpu'];
+  await assert.rejects(embedder.embed(['記事A']), /no adapter/);
+  assert.deepEqual(fake.loads, ['webgpu', 'cpu']);
+  assert.equal(warnings.length, 1);
+
+  fake.loadBroken = [];
+  assert.deepEqual(await embedder.embed(['記事A']), [unit(0)]);
+  assert.deepEqual(fake.loads, ['webgpu', 'cpu', 'cpu']);
+  assert.equal(warnings.length, 1);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('途中で計算に失敗したら、計算済みの記事を残し、続きだけを cpu で計算する', async () => {
+  const dir = fakeSite();
+  const warnings = [];
+  const infos = [];
+  const log = { info: (...a) => infos.push(format(...a)), warn: (...a) => warnings.push(format(...a)) };
+  const embedder = createEmbedder({ baseDir: dir, cacheDir: path.join(dir, '.yukari-cache'), device: 'webgpu', log });
+  const fake = require(path.join(dir, 'node_modules', '@huggingface', 'transformers'));
+  fake.healthyRuns = 1;
+  assert.deepEqual(await embedder.embed(['記事A', '記事B', '記事C']), [unit(0), unit(0), unit(0)]);
+  assert.deepEqual(fake.runs, [['webgpu', '記事A'], ['cpu', '記事B'], ['cpu', '記事C']]);
+  assert.deepEqual(warnings, ['yukari: device "webgpu" で計算できないため cpu で続けます(device lost)']);
+  assert.equal(infos.length, 1);
+  assert.match(infos[0], /^yukari: 3 posts embedded on cpu, \d+ ms$/);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
