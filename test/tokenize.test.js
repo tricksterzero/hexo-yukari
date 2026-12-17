@@ -36,6 +36,16 @@ test('コード・タグプラグイン・URL・HTML を取り除き、リンク
   assert.equal(stripMarkup(md).replace(/\s+/g, ' ').trim(), '関連記事 本文');
 });
 
+test('画像とリンクの URL に対になった括弧があっても、URL の後ろの部分を残さない', () => {
+  const md = '![その1の結果](/images/OC1(6000MT)_20241208.webp)\n[解説](https://example.com/A_(B) "linux")';
+  assert.equal(stripMarkup(md).replace(/\s+/g, ' ').trim(), '解説');
+});
+
+test('対にならない「(」があれば、画像とリンクは最初の「)」までとする', () => {
+  const md = '[Guide](/guide "Build (notes") End ![Alt](/a.webp "Build (notes") [Doc](/docs/A\\(B) 本文';
+  assert.equal(stripMarkup(md).replace(/\s+/g, ' ').trim(), 'Guide End Doc 本文');
+});
+
 test('タグでない「<」から次の「>」までは消さない', () => {
   assert.equal(stripMarkup('1 < 2 の比較と、矢印 -> の説明'), '1 < 2 の比較と、矢印 -> の説明');
 });
