@@ -13,7 +13,7 @@ const silent = { info() {}, warn() {} };
 // 長さ DIM の、k 番目だけが1のベクトル
 const unit = (k) => Array.from({ length: DIM }, (_, i) => (i === k ? 1 : 0));
 
-test('意味ベクトルに渡す文章は、タイトルと記法を取り除いた本文', () => {
+test('意味ベクトルに渡す文章は、タイトルと、リンクを文字にしてコードを除いた本文', () => {
   assert.equal(embeddingText('題名', '本文の[リンク](/a.html)と`code`\n\n次の段落'), '題名\n本文のリンクと 次の段落');
 });
 
